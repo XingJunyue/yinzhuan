@@ -105,9 +105,10 @@ object Converter {
             ex.selectTrack(track)
             val inFmt = ex.getTrackFormat(track)
             val mime = inFmt.getString(MediaFormat.KEY_MIME)!!
-            codec = try { MediaCodec.createDecoderByType(mime) } catch (e: Exception) { throw ConvertException("手机不支持解码这个格式（$mime）") }
-            codec.configure(inFmt, null, null, 0)
-            codec.start()
+            val dec = try { MediaCodec.createDecoderByType(mime) } catch (e: Exception) { throw ConvertException("手机不支持解码这个格式（$mime）") }
+            codec = dec
+            dec.configure(inFmt, null, null, 0)
+            dec.start()
             sink.write(tag)
 
             val info = MediaCodec.BufferInfo()
@@ -128,30 +129,30 @@ object Converter {
 
             while (!outDone) {
                 if (!inDone) {
-                    val i = codec.dequeueInputBuffer(10_000)
+                    val i = dec.dequeueInputBuffer(10_000)
                     if (i >= 0) {
-                        val buf = codec.getInputBuffer(i)!!
+                        val buf = dec.getInputBuffer(i)!!
                         val n = ex.readSampleData(buf, 0)
                         if (n < 0) {
-                            codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true
+                            dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true
                         } else {
-                            codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance()
+                            dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance()
                         }
                     }
                 }
-                val o = codec.dequeueOutputBuffer(info, 10_000)
+                val o = dec.dequeueOutputBuffer(info, 10_000)
                 when {
-                    o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> readFormat(codec.outputFormat)
+                    o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> readFormat(dec.outputFormat)
                     o >= 0 -> {
                         if (info.size > 0) {
                             if (lame == 0L) {
-                                readFormat(codec.getOutputFormat(o))
+                                readFormat(dec.getOutputFormat(o))
                                 val ch = if (srcCh >= 2) 2 else 1
                                 lame = Lame.open(rate, ch, Plan.outRate(rate), kbps)
                                 if (lame == 0L) throw ConvertException("编码器初始化失败（${rate}Hz）")
                             }
                             val ch = if (srcCh >= 2) 2 else 1
-                            val buf = codec.getOutputBuffer(o)!!.order(ByteOrder.LITTLE_ENDIAN)
+                            val buf = dec.getOutputBuffer(o)!!.order(ByteOrder.LITTLE_ENDIAN)
                             buf.position(info.offset); buf.limit(info.offset + info.size)
                             val bps = when (enc) { AudioFormat.ENCODING_PCM_FLOAT, 22 -> 4; 21 -> 3; AudioFormat.ENCODING_PCM_8BIT -> 1; else -> 2 }
                             val frames = info.size / (bps * srcCh)
@@ -179,7 +180,7 @@ object Converter {
                             val p = (info.presentationTimeUs * 1000 / durationUs).toInt().coerceIn(0, 1000)
                             if (p != lastP) { lastP = p; progress(p / 1000f) }
                         }
-                        codec.releaseOutputBuffer(o, false)
+                        dec.releaseOutputBuffer(o, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
                     }
                 }
