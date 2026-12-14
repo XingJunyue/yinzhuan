@@ -120,6 +120,7 @@ object Converter {
             var pcm = ShortArray(0)
             var mp3 = ByteArray(0)
             var lastP = -1
+            var nIn = 0; var nOut = 0; var nEmpty = 0; var firstRead = 0
 
             fun readFormat(f: MediaFormat) {
                 rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -133,10 +134,11 @@ object Converter {
                     if (i >= 0) {
                         val buf = dec.getInputBuffer(i)!!
                         val n = ex.readSampleData(buf, 0)
+                        if (nIn == 0) firstRead = n
                         if (n < 0) {
                             dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true
                         } else {
-                            dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance()
+                            dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance(); nIn++
                         }
                     }
                 }
@@ -144,6 +146,7 @@ object Converter {
                 when {
                     o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> readFormat(dec.outputFormat)
                     o >= 0 -> {
+                        if (info.size > 0) nOut++ else nEmpty++
                         if (info.size > 0) {
                             if (lame == 0L) {
                                 readFormat(dec.getOutputFormat(o))
@@ -185,7 +188,7 @@ object Converter {
                     }
                 }
             }
-            if (lame == 0L) throw ConvertException("没有解码出任何声音")
+            if (lame == 0L) throw ConvertException("没有解码出任何声音（$mime in=$nIn first=$firstRead out=$nOut empty=$nEmpty codec=${dec.name}）")
             if (mp3.size < 7200) mp3 = ByteArray(7200)
             val n = Lame.flush(lame, mp3)
             if (n > 0) sink.write(mp3, 0, n)

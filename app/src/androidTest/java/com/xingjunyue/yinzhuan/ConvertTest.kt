@@ -56,6 +56,13 @@ class ConvertTest {
         r.file.delete()
     }
 
+    @Test fun flac16bit44k() {
+        val r = Converter.convert(ctx, asset("test16.flac"), File(ctx.cacheDir, "o4"))
+        assertEquals(320, r.kbps)
+        assertTrue("size ${r.bytes}", r.bytes in 200_000L..300_000L)
+        r.file.delete()
+    }
+
     @Test fun lowersBitrateToFitCap() {
         val cap = 150_000L
         val r = Converter.convert(ctx, asset("test.flac"), File(ctx.cacheDir, "o2"), cap)
