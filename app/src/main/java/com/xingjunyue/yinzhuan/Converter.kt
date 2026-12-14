@@ -14,6 +14,7 @@ import android.provider.OpenableColumns
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class ConvertException(msg: String) : Exception(msg)
@@ -66,26 +67,100 @@ object Converter {
         }
     }
 
+    /** True if the file is FLAC (optionally behind an ID3v2 tag). */
+    fun isFlac(ctx: Context, uri: Uri): Boolean = runCatching {
+        ctx.contentResolver.openInputStream(uri)!!.use { ins ->
+            val head = ByteArray(10)
+            if (ins.readNBytesCompat(head) < 4) return@use false
+            var skip = Id3.tagLength(head)
+            if (skip > 0) {
+                var left = (skip - 10).toLong()
+                while (left > 0) { val k = ins.skip(left); if (k <= 0) break; left -= k }
+                val m = ByteArray(4)
+                ins.readNBytesCompat(m) == 4 && String(m, Charsets.ISO_8859_1) == "fLaC"
+            } else String(head, 0, 4, Charsets.ISO_8859_1) == "fLaC"
+        }
+    }.getOrDefault(false)
+
+    private fun java.io.InputStream.readNBytesCompat(b: ByteArray): Int {
+        var n = 0
+        while (n < b.size) { val r = read(b, n, b.size - n); if (r < 0) break; n += r }
+        return n
+    }
+
+    private class FlacInfo(val rate: Int, val channels: Int, val bits: Int, val frames: Long)
+
+    private fun <T> withFlac(ctx: Context, uri: Uri, block: (Long, FlacInfo) -> T): T {
+        val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: throw ConvertException("打不开文件")
+        pfd.use {
+            val h = Lame.flacOpen(it.fd)
+            if (h == 0L) throw ConvertException("FLAC 文件损坏或不支持")
+            try {
+                val a = LongArray(4); Lame.flacInfo(h, a)
+                return block(h, FlacInfo(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3]))
+            } finally { Lame.flacClose(h) }
+        }
+    }
+
     /** Converts [uri] into an MP3 file in [outDir]. Lowers the bitrate only if 320 kbps would exceed [cap]. */
     fun convert(ctx: Context, uri: Uri, outDir: File, cap: Long = Plan.CAP_BYTES, progress: (Float) -> Unit = {}): Result {
         val (tag, hasCover) = buildTag(ctx, uri)
-        val probe = MediaExtractor()
-        val durationUs = try {
-            probe.setDataSource(ctx, uri, null)
-            val t = audioTrack(probe) ?: throw ConvertException("文件里没有可读的音轨")
-            val f = probe.getTrackFormat(t)
-            if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) else 0L
-        } finally { probe.release() }
+        val flac = isFlac(ctx, uri)
+        val durationUs = if (flac) withFlac(ctx, uri) { _, i -> if (i.rate > 0) i.frames * 1_000_000 / i.rate else 0L }
+        else {
+            val probe = MediaExtractor()
+            try {
+                probe.setDataSource(ctx, uri, null)
+                val t = audioTrack(probe) ?: throw ConvertException("文件里没有可读的音轨")
+                val f = probe.getTrackFormat(t)
+                if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) else 0L
+            } finally { probe.release() }
+        }
 
         var kbps = Plan.pick(durationUs, tag.size, cap)
         outDir.mkdirs()
         val out = File(outDir, "yz_${System.nanoTime()}.mp3")
         while (true) {
-            encodeOnce(ctx, uri, out, tag, kbps, durationUs, progress)
+            if (flac) encodeFlac(ctx, uri, out, tag, kbps, progress)
+            else encodeOnce(ctx, uri, out, tag, kbps, durationUs, progress)
             if (out.length() <= cap) return Result(out, kbps, out.length(), durationUs, hasCover)
             kbps = Plan.lower(kbps) ?: throw ConvertException("最低码率也超过大小上限")
         }
     }
+
+    private fun encodeFlac(ctx: Context, uri: Uri, out: File, tag: ByteArray, kbps: Int, progress: (Float) -> Unit) =
+        withFlac(ctx, uri) { h, info ->
+            if (info.rate <= 0 || info.channels <= 0) throw ConvertException("FLAC 信息不完整")
+            val ch = if (info.channels >= 2) 2 else 1
+            val lame = Lame.open(info.rate, ch, Plan.outRate(info.rate), kbps)
+            if (lame == 0L) throw ConvertException("编码器初始化失败（${info.rate}Hz）")
+            val block = 8192
+            val pcm = FloatArray(block * 2)
+            val mp3 = ByteArray((block * 1.25 + 7200).toInt())
+            var done = 0L
+            var lastP = -1
+            try {
+                BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { sink ->
+                    sink.write(tag)
+                    while (true) {
+                        val n = Lame.flacRead(h, pcm, block)
+                        if (n <= 0) break
+                        val m = Lame.encodeFloat(lame, pcm, n, ch, mp3)
+                        if (m < 0) throw ConvertException("编码出错（$m）")
+                        sink.write(mp3, 0, m)
+                        done += n
+                        if (info.frames > 0) {
+                            val p = (done * 1000 / info.frames).toInt().coerceIn(0, 1000)
+                            if (p != lastP) { lastP = p; progress(p / 1000f) }
+                        }
+                    }
+                    if (done == 0L) throw ConvertException("没有解码出任何声音")
+                    val m = Lame.flush(lame, mp3)
+                    if (m > 0) sink.write(mp3, 0, m)
+                }
+            } finally { Lame.close(lame) }
+            progress(1f)
+        }
 
     private fun audioTrack(ex: MediaExtractor): Int? {
         for (i in 0 until ex.trackCount) {
@@ -105,22 +180,14 @@ object Converter {
             ex.selectTrack(track)
             val inFmt = ex.getTrackFormat(track)
             val mime = inFmt.getString(MediaFormat.KEY_MIME)!!
-            val dec = try { MediaCodec.createDecoderByType(mime) } catch (e: Exception) { throw ConvertException("手机不支持解码这个格式（$mime）") }
-            codec = dec
-            dec.configure(inFmt, null, null, 0)
-            dec.start()
             sink.write(tag)
 
-            val info = MediaCodec.BufferInfo()
-            var inDone = false
-            var outDone = false
             var rate = inFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var srcCh = inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            var enc = AudioFormat.ENCODING_PCM_16BIT
+            var enc = if (inFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) inFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
             var pcm = ShortArray(0)
             var mp3 = ByteArray(0)
             var lastP = -1
-            var nIn = 0; var nOut = 0; var nEmpty = 0; var firstRead = 0
 
             fun readFormat(f: MediaFormat) {
                 rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -128,67 +195,91 @@ object Converter {
                 enc = if (f.containsKey(MediaFormat.KEY_PCM_ENCODING)) f.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
             }
 
-            while (!outDone) {
-                if (!inDone) {
-                    val i = dec.dequeueInputBuffer(10_000)
-                    if (i >= 0) {
-                        val buf = dec.getInputBuffer(i)!!
-                        val n = ex.readSampleData(buf, 0)
-                        if (nIn == 0) firstRead = n
-                        if (n < 0) {
-                            dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true
-                        } else {
-                            dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance(); nIn++
+            fun emit(buf: ByteBuffer, size: Int, timeUs: Long) {
+                if (size <= 0) return
+                buf.order(ByteOrder.LITTLE_ENDIAN)
+                val ch = if (srcCh >= 2) 2 else 1
+                if (lame == 0L) {
+                    lame = Lame.open(rate, ch, Plan.outRate(rate), kbps)
+                    if (lame == 0L) throw ConvertException("编码器初始化失败（${rate}Hz）")
+                }
+                val bps = when (enc) { AudioFormat.ENCODING_PCM_FLOAT, 22 -> 4; 21 -> 3; AudioFormat.ENCODING_PCM_8BIT -> 1; else -> 2 }
+                val frames = size / (bps * srcCh)
+                if (pcm.size < frames * ch) pcm = ShortArray(frames * ch)
+                var w = 0
+                for (fIdx in 0 until frames) {
+                    for (c in 0 until srcCh) {
+                        val s: Int = when (enc) {
+                            AudioFormat.ENCODING_PCM_FLOAT -> (buf.float.coerceIn(-1f, 1f) * 32767f).toInt()
+                            22 -> buf.int shr 16
+                            21 -> { buf.get(); val b1 = buf.get().toInt() and 0xFF; val b2 = buf.get().toInt(); (b2 shl 8) or b1 }
+                            AudioFormat.ENCODING_PCM_8BIT -> ((buf.get().toInt() and 0xFF) - 128) shl 8
+                            else -> buf.short.toInt()
                         }
+                        if (c < ch) pcm[w++] = s.toShort()
                     }
                 }
-                val o = dec.dequeueOutputBuffer(info, 10_000)
-                when {
-                    o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> readFormat(dec.outputFormat)
-                    o >= 0 -> {
-                        if (info.size > 0) nOut++ else nEmpty++
-                        if (info.size > 0) {
-                            if (lame == 0L) {
-                                readFormat(dec.getOutputFormat(o))
-                                val ch = if (srcCh >= 2) 2 else 1
-                                lame = Lame.open(rate, ch, Plan.outRate(rate), kbps)
-                                if (lame == 0L) throw ConvertException("编码器初始化失败（${rate}Hz）")
+                val need = (frames * 1.25 + 7200).toInt()
+                if (mp3.size < need) mp3 = ByteArray(need)
+                val n = Lame.encode(lame, pcm, frames, ch, mp3)
+                if (n < 0) throw ConvertException("编码出错（$n）")
+                sink.write(mp3, 0, n)
+                if (durationUs > 0) {
+                    val p = (timeUs * 1000 / durationUs).toInt().coerceIn(0, 1000)
+                    if (p != lastP) { lastP = p; progress(p / 1000f) }
+                }
+            }
+
+            if (mime == MediaFormat.MIMETYPE_AUDIO_RAW) {
+                // Already PCM (e.g. WAV): read straight from the extractor, no decoder needed.
+                val cap = maxOf(if (inFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) inFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0, 1 shl 20)
+                val buf = ByteBuffer.allocateDirect(cap)
+                while (true) {
+                    buf.clear()
+                    val n = ex.readSampleData(buf, 0)
+                    if (n < 0) break
+                    buf.position(0); buf.limit(n)
+                    emit(buf, n, ex.sampleTime)
+                    ex.advance()
+                }
+            } else {
+                val dec = try { MediaCodec.createDecoderByType(mime) } catch (e: Exception) { throw ConvertException("手机不支持解码这个格式（$mime）") }
+                codec = dec
+                dec.configure(inFmt, null, null, 0)
+                dec.start()
+                val info = MediaCodec.BufferInfo()
+                var inDone = false
+                var outDone = false
+                while (!outDone) {
+                    if (!inDone) {
+                        val i = dec.dequeueInputBuffer(10_000)
+                        if (i >= 0) {
+                            val buf = dec.getInputBuffer(i)!!
+                            val n = ex.readSampleData(buf, 0)
+                            if (n < 0) {
+                                dec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true
+                            } else {
+                                dec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance()
                             }
-                            val ch = if (srcCh >= 2) 2 else 1
-                            val buf = dec.getOutputBuffer(o)!!.order(ByteOrder.LITTLE_ENDIAN)
-                            buf.position(info.offset); buf.limit(info.offset + info.size)
-                            val bps = when (enc) { AudioFormat.ENCODING_PCM_FLOAT, 22 -> 4; 21 -> 3; AudioFormat.ENCODING_PCM_8BIT -> 1; else -> 2 }
-                            val frames = info.size / (bps * srcCh)
-                            if (pcm.size < frames * ch) pcm = ShortArray(frames * ch)
-                            var w = 0
-                            for (fIdx in 0 until frames) {
-                                for (c in 0 until srcCh) {
-                                    val s: Int = when (enc) {
-                                        AudioFormat.ENCODING_PCM_FLOAT -> (buf.float.coerceIn(-1f, 1f) * 32767f).toInt()
-                                        22 -> buf.int shr 16
-                                        21 -> { buf.get(); val b1 = buf.get().toInt() and 0xFF; val b2 = buf.get().toInt(); (b2 shl 8) or b1 }
-                                        AudioFormat.ENCODING_PCM_8BIT -> ((buf.get().toInt() and 0xFF) - 128) shl 8
-                                        else -> buf.short.toInt()
-                                    }
-                                    if (c < ch) pcm[w++] = s.toShort()
-                                }
+                        }
+                    }
+                    val o = dec.dequeueOutputBuffer(info, 10_000)
+                    when {
+                        o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> readFormat(dec.outputFormat)
+                        o >= 0 -> {
+                            if (info.size > 0) {
+                                if (lame == 0L) readFormat(dec.getOutputFormat(o))
+                                val buf = dec.getOutputBuffer(o)!!
+                                buf.position(info.offset); buf.limit(info.offset + info.size)
+                                emit(buf, info.size, info.presentationTimeUs)
                             }
-                            val need = (frames * 1.25 + 7200).toInt()
-                            if (mp3.size < need) mp3 = ByteArray(need)
-                            val n = Lame.encode(lame, pcm, frames, ch, mp3)
-                            if (n < 0) throw ConvertException("编码出错（$n）")
-                            sink.write(mp3, 0, n)
+                            dec.releaseOutputBuffer(o, false)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
                         }
-                        if (durationUs > 0) {
-                            val p = (info.presentationTimeUs * 1000 / durationUs).toInt().coerceIn(0, 1000)
-                            if (p != lastP) { lastP = p; progress(p / 1000f) }
-                        }
-                        dec.releaseOutputBuffer(o, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
                     }
                 }
             }
-            if (lame == 0L) throw ConvertException("没有解码出任何声音（$mime in=$nIn first=$firstRead out=$nOut empty=$nEmpty codec=${dec.name}）")
+            if (lame == 0L) throw ConvertException("没有解码出任何声音")
             if (mp3.size < 7200) mp3 = ByteArray(7200)
             val n = Lame.flush(lame, mp3)
             if (n > 0) sink.write(mp3, 0, n)

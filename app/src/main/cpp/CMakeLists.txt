@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(yinzhuan C)
 file(GLOB LAME_SRC ${CMAKE_CURRENT_SOURCE_DIR}/lame/*.c)
-add_library(yzlame SHARED yz_jni.c yz_lame.c ${LAME_SRC})
+add_library(yzlame SHARED yz_jni.c yz_lame.c yz_flac.c ${LAME_SRC})
 target_include_directories(yzlame PRIVATE lame .)
 target_compile_definitions(yzlame PRIVATE STDC_HEADERS=1 HAVE_STDINT_H=1 HAVE_MEMCPY=1 HAVE_STRCHR=1 HAVE_LIMITS_H=1 HAVE_ERRNO_H=1 HAVE_FCNTL_H=1 TAKEHIRO_IEEE754_HACK=1 ieee754_float32_t=float NDEBUG)
 target_compile_options(yzlame PRIVATE -O3 -ffast-math -Wno-shift-negative-value -Wno-implicit-function-declaration -Wno-unused-parameter -Wno-absolute-value -Wno-deprecated-non-prototype)
