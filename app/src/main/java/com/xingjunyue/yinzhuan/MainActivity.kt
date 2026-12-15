@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
 
 private val Blue = Color(0xFF1F6FEB)
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun App(vm: ConvertViewModel) {
     val scheme = lightColorScheme(primary = Blue)
@@ -71,16 +72,24 @@ fun App(vm: ConvertViewModel) {
             Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
                 Spacer(Modifier.height(28.dp))
                 Text("音转", fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                Text("转成 320kbps MP3，保留封面和歌曲信息，单个文件不超过 45 MiB",
+                Text("转成 320kbps MP3，支持网易云 NCM，保留封面和歌曲信息，MP3 不超过 45 MiB",
                     fontSize = 14.sp, color = Color(0xFF666A70), modifier = Modifier.padding(top = 4.dp))
                 Spacer(Modifier.height(20.dp))
                 Button(
-                    onClick = { pick.launch(arrayOf("audio/*")) },
+                    onClick = { pick.launch(arrayOf("audio/*", "application/octet-stream")) },
                     modifier = Modifier.fillMaxWidth().height(56.dp),
                     shape = MaterialTheme.shapes.large
                 ) { Text("选择音频", fontSize = 17.sp) }
                 Text("也可以在文件管理或网盘里「分享」给音转。输出到 音乐/音转 文件夹。",
                     fontSize = 12.sp, color = Color(0xFF8A8F96), modifier = Modifier.padding(top = 8.dp))
+                Spacer(Modifier.height(14.dp))
+                Text("网易云 NCM 转成", fontSize = 14.sp, color = Color(0xFF444A50))
+                Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = vm.mode == OutMode.MP3, onClick = { vm.changeMode(OutMode.MP3) }, label = { Text("MP3 320k") })
+                    FilterChip(selected = vm.mode == OutMode.LOSSLESS, onClick = { vm.changeMode(OutMode.LOSSLESS) }, label = { Text("FLAC 无损") })
+                }
+                Text(if (vm.mode == OutMode.LOSSLESS) "NCM 里是 FLAC 就原样解出 FLAC；里面本来是 MP3 的只能出 MP3。" else "NCM 里是 FLAC 就转 320k MP3；里面是 MP3 的直接解出，不重新压缩。",
+                    fontSize = 12.sp, color = Color(0xFF8A8F96), modifier = Modifier.padding(top = 4.dp))
                 Spacer(Modifier.height(16.dp))
                 if (vm.jobs.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

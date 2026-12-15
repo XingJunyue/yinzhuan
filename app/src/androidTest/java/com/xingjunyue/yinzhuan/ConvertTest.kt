@@ -73,6 +73,41 @@ class ConvertTest {
         r.file.delete()
     }
 
+    private fun meta(f: File): Triple<String?, String?, Boolean> {
+        val r = android.media.MediaMetadataRetriever()
+        try {
+            r.setDataSource(f.absolutePath)
+            return Triple(r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE),
+                r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST), r.embeddedPicture != null)
+        } finally { r.release() }
+    }
+
+    @Test fun ncmFlacToLossless() {
+        val r = Converter.convertAny(ctx, asset("test_flac.ncm"), File(ctx.cacheDir, "n1"), OutMode.LOSSLESS)
+        assertEquals("flac", r.ext); assertEquals("lossless", r.kind)
+        assertTrue("dur ${r.durationUs}", r.durationUs in 5_900_000L..6_100_000L)
+        val (t, a, pic) = meta(r.file)
+        assertEquals("测试歌曲", t); assertTrue("artist $a", a!!.contains("音转")); assertTrue(pic)
+        r.file.delete()
+    }
+
+    @Test fun ncmFlacToMp3() {
+        val r = Converter.convertAny(ctx, asset("test_flac.ncm"), File(ctx.cacheDir, "n2"), OutMode.MP3)
+        assertEquals("mp3", r.ext); assertEquals("encoded", r.kind); assertEquals(320, r.kbps)
+        val (t, _, pic) = meta(r.file)
+        assertEquals("测试歌曲", t); assertTrue(pic)
+        r.file.delete()
+    }
+
+    @Test fun ncmMp3IsCopied() {
+        val r = Converter.convertAny(ctx, asset("test_mp3.ncm"), File(ctx.cacheDir, "n3"), OutMode.LOSSLESS)
+        assertEquals("mp3", r.ext); assertEquals("copied", r.kind)
+        assertTrue("dur ${r.durationUs}", r.durationUs in 5_800_000L..6_200_000L)
+        val (t, _, pic) = meta(r.file)
+        assertEquals("测试歌曲", t); assertTrue(pic)
+        r.file.delete()
+    }
+
     @Test fun lowersBitrateToFitCap() {
         val cap = 150_000L
         val r = Converter.convert(ctx, asset("test.flac"), File(ctx.cacheDir, "o2"), cap)

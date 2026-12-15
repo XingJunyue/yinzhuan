@@ -27,6 +27,11 @@ class ConvertViewModel(app: Application) : AndroidViewModel(app) {
     val jobs = mutableStateListOf<Job>()
     private val queue = Channel<Job>(Channel.UNLIMITED)
     private var nextId = 0L
+    private val prefs = app.getSharedPreferences("yz", android.content.Context.MODE_PRIVATE)
+    var mode by mutableStateOf(runCatching { OutMode.valueOf(prefs.getString("ncm_mode", "MP3")!!) }.getOrDefault(OutMode.MP3))
+        private set
+
+    fun changeMode(m: OutMode) { mode = m; prefs.edit().putString("ncm_mode", m.name).apply() }
 
     init {
         viewModelScope.launch {
@@ -52,16 +57,22 @@ class ConvertViewModel(app: Application) : AndroidViewModel(app) {
         val tmp = File(ctx.cacheDir, "out")
         try {
             val r = withContext(Dispatchers.Default) {
-                Converter.convert(ctx, j.uri, tmp) { p -> viewModelScope.launch(Dispatchers.Main) { j.progress = p } }
+                Converter.convertAny(ctx, j.uri, tmp, mode) { p -> viewModelScope.launch(Dispatchers.Main) { j.progress = p } }
             }
             withContext(Dispatchers.IO) {
-                try { Converter.publish(ctx, r.file, Converter.baseName(j.name)) } finally { r.file.delete() }
+                try { Converter.publish(ctx, r.file, Converter.baseName(j.name), r.ext) } finally { r.file.delete() }
             }
             val mib = String.format(Locale.US, "%.1f", r.bytes / 1048576.0)
             val sec = r.durationUs / 1_000_000
-            j.detail = "完成 · ${r.kbps}kbps · $mib MiB · ${sec / 60}:${String.format(Locale.US, "%02d", sec % 60)}" +
-                (if (r.hasCover) " · 有封面" else " · 原文件无封面") +
-                (if (r.kbps < 320) " · 为不超过 45 MiB 已降码率" else "")
+            val len = "${sec / 60}:${String.format(Locale.US, "%02d", sec % 60)}"
+            val what = when (r.kind) {
+                "lossless" -> "FLAC 无损"
+                "copied" -> "MP3" + (if (r.kbps > 0) " ${r.kbps}kbps" else "") + "（NCM 里原本就是 MP3，未重新编码）"
+                else -> "MP3 ${r.kbps}kbps"
+            }
+            j.detail = "完成 · $what · $mib MiB · $len" +
+                (if (r.hasCover) " · 有封面" else " · 无封面") +
+                (if (r.kind == "encoded" && r.kbps < 320) " · 为不超过 45 MiB 已降码率" else "")
             j.state = JobState.Done
         } catch (e: Throwable) {
             j.detail = "失败：" + (e.message ?: e.javaClass.simpleName)

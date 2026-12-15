@@ -19,7 +19,15 @@ import java.nio.ByteOrder
 
 class ConvertException(msg: String) : Exception(msg)
 
-data class Result(val file: File, val kbps: Int, val bytes: Long, val durationUs: Long, val hasCover: Boolean)
+data class Result(
+    val file: File, val kbps: Int, val bytes: Long, val durationUs: Long, val hasCover: Boolean,
+    val ext: String = "mp3",
+    /** "encoded" = made by LAME, "copied" = original MP3 kept, "lossless" = original FLAC kept */
+    val kind: String = "encoded",
+    val fromNcm: Boolean = false,
+)
+
+enum class OutMode { MP3, LOSSLESS }
 
 /** Decodes any audio Android can read (FLAC, WAV, ALAC/M4A, OGG, MP3...) and encodes MP3 with LAME. */
 object Converter {
@@ -103,8 +111,9 @@ object Converter {
     }
 
     /** Converts [uri] into an MP3 file in [outDir]. Lowers the bitrate only if 320 kbps would exceed [cap]. */
-    fun convert(ctx: Context, uri: Uri, outDir: File, cap: Long = Plan.CAP_BYTES, progress: (Float) -> Unit = {}): Result {
-        val (tag, hasCover) = buildTag(ctx, uri)
+    fun convert(ctx: Context, uri: Uri, outDir: File, cap: Long = Plan.CAP_BYTES, tagOverride: Pair<ByteArray, Boolean>? = null,
+                progress: (Float) -> Unit = {}): Result {
+        val (tag, hasCover) = tagOverride ?: buildTag(ctx, uri)
         val flac = isFlac(ctx, uri)
         val durationUs = if (flac) withFlac(ctx, uri) { _, i -> if (i.rate > 0) i.frames * 1_000_000 / i.rate else 0L }
         else {
@@ -161,6 +170,74 @@ object Converter {
             } finally { Lame.close(lame) }
             progress(1f)
         }
+
+    fun isNcm(ctx: Context, uri: Uri): Boolean = runCatching {
+        ctx.contentResolver.openInputStream(uri)!!.use { val h = ByteArray(8); it.readNBytesCompat(h) == 8 && Ncm.isNcm(h) }
+    }.getOrDefault(false)
+
+    /** Any input: .ncm is unwrapped first; everything else goes to MP3. */
+    fun convertAny(ctx: Context, uri: Uri, outDir: File, mode: OutMode, cap: Long = Plan.CAP_BYTES, progress: (Float) -> Unit = {}): Result =
+        if (isNcm(ctx, uri)) convertNcm(ctx, uri, outDir, mode, cap, progress) else convert(ctx, uri, outDir, cap, null, progress)
+
+    fun convertNcm(ctx: Context, uri: Uri, outDir: File, mode: OutMode, cap: Long = Plan.CAP_BYTES, progress: (Float) -> Unit = {}): Result {
+        outDir.mkdirs()
+        val raw = File(outDir, "ncm_${System.nanoTime()}.raw")
+        try {
+            val info = (ctx.contentResolver.openInputStream(uri) ?: throw ConvertException("打不开文件")).use { ins ->
+                BufferedOutputStream(FileOutputStream(raw), 1 shl 16).use { Ncm.decrypt(ins, it) }
+            }
+            progress(0.05f)
+            val head = ByteArray(10)
+            raw.inputStream().use { it.readNBytesCompat(head) }
+            val innerFlac = isFlac(ctx, Uri.fromFile(raw))
+            val looksMp3 = Id3.tagLength(head) > 0 || ((head[0].toInt() and 0xFF) == 0xFF && (head[1].toInt() and 0xE0) == 0xE0)
+            if (!innerFlac && !looksMp3) throw ConvertException("NCM 解出来的不是 FLAC 或 MP3")
+            val m = info.meta
+            val artist = m.artists.joinToString("/")
+            val cover = info.cover
+
+            if (innerFlac && mode == OutMode.LOSSLESS) {
+                val out = File(outDir, "yz_${System.nanoTime()}.flac")
+                raw.inputStream().use { ins -> BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { o ->
+                    FlacTag.retag(ins, o, listOf("TITLE" to (m.title ?: ""), "ARTIST" to artist, "ALBUM" to (m.album ?: "")), cover)
+                } }
+                val dur = withFlac(ctx, Uri.fromFile(out)) { _, i -> if (i.rate > 0) i.frames * 1_000_000 / i.rate else 0L }
+                progress(1f)
+                return Result(out, 0, out.length(), dur, cover != null, "flac", "lossless", true)
+            }
+
+            val tag = Id3().text("TIT2", m.title).text("TPE1", artist).text("TALB", m.album).cover(cover).build()
+            if (innerFlac) {
+                return convert(ctx, Uri.fromFile(raw), outDir, cap, tag to (cover != null)) { p -> progress(0.05f + p * 0.95f) }
+                    .copy(fromNcm = true)
+            }
+            // Inner MP3: keep the original audio, just swap in our tag.
+            val out = File(outDir, "yz_${System.nanoTime()}.mp3")
+            raw.inputStream().use { ins ->
+                val skip = Id3.tagLength(head).toLong()
+                var left = skip
+                while (left > 0) { val k = ins.skip(left); if (k <= 0) break; left -= k }
+                BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { o -> o.write(tag); ins.copyTo(o, 1 shl 16) }
+            }
+            val r = MediaMetadataRetriever()
+            val (dur, kbps) = try {
+                r.setDataSource(out.absolutePath)
+                val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                val b = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull() ?: 0
+                (d * 1000) to ((b + 500) / 1000)
+            } catch (e: Exception) { 0L to 0 } finally { runCatching { r.release() } }
+            if (mode == OutMode.MP3 && out.length() > cap) {
+                try {
+                    return convert(ctx, Uri.fromFile(out), outDir, cap, tag to (cover != null)) { p -> progress(0.05f + p * 0.95f) }
+                        .copy(fromNcm = true)
+                } finally { out.delete() }
+            }
+            progress(1f)
+            return Result(out, kbps, out.length(), dur, cover != null, "mp3", "copied", true)
+        } finally {
+            raw.delete()
+        }
+    }
 
     private fun audioTrack(ex: MediaExtractor): Int? {
         for (i in 0 until ex.trackCount) {
@@ -293,10 +370,10 @@ object Converter {
     }
 
     /** Copies a finished MP3 into Music/音转 so music players see it. Returns its content Uri. */
-    fun publish(ctx: Context, file: File, name: String): Uri {
+    fun publish(ctx: Context, file: File, name: String, ext: String = "mp3"): Uri {
         val values = ContentValues().apply {
-            put(MediaStore.Audio.Media.DISPLAY_NAME, "$name.mp3")
-            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mpeg")
+            put(MediaStore.Audio.Media.DISPLAY_NAME, "$name.$ext")
+            put(MediaStore.Audio.Media.MIME_TYPE, if (ext == "flac") "audio/flac" else "audio/mpeg")
             put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/音转")
             put(MediaStore.Audio.Media.IS_PENDING, 1)
         }
